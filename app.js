@@ -1,17 +1,15 @@
 /* 今天吃什么 · 食堂随机机
-   权重 = 态度系数 × 新鲜度(冷却) × 7 天重复惩罚
-   —— 抽中后新鲜度骤降，随时间指数量回升；讨厌则权重归零。 */
+   权重 = 态度系数 × 抽中冷却（每抽中一次再乘一次残留系数，不随时间回升）
+   —— 讨厌则权重归零。 */
 (function () {
   'use strict';
 
   var STORE_KEY = 'canteen-roulette-v1';
 
   var DEFAULT_SETTINGS = {
-    tauHours: 12,        // 冷却恢复时长（小时）
-    decay: 0.82,         // 抽中后残留系数：越小冷却越狠
+    residual: 0.18,      // 每抽中一次后残留的权重（0.18 = 只剩 18%）
     likeBoost: 2.4,      // 喜欢加成
-    dislikePenalty: 0.3, // 不喜欢系数
-    freqPenalty: 0.08    // 7 天内重复次数惩罚
+    dislikePenalty: 0.3  // 不喜欢系数
   };
 
   // 示例菜单：南航将军路校区常见窗口。价格与楼层请按自己校区的实际情况改。
@@ -94,6 +92,16 @@
     };
   }
 
+  function normalizeSettings(raw) {
+    var st = Object.assign({}, DEFAULT_SETTINGS, raw || {});
+    // 旧版本存的是 decay(0.82)，换算成 residual(0.18)
+    if (st.residual == null && typeof st.decay === 'number') st.residual = clamp(1 - st.decay, 0.02, 0.95);
+    delete st.decay;
+    delete st.tauHours;
+    delete st.freqPenalty;
+    return st;
+  }
+
   function loadState() {
     try {
       var raw = localStorage.getItem(STORE_KEY);
@@ -104,7 +112,7 @@
         version: 1,
         dishes: s.dishes.map(normalizeDish).filter(function (d) { return d.name; }),
         history: Array.isArray(s.history) ? s.history.slice(0, 300) : [],
-        settings: Object.assign({}, DEFAULT_SETTINGS, s.settings || {})
+        settings: normalizeSettings(s.settings)
       };
     } catch (e) {
       return seedState();
@@ -120,31 +128,19 @@
   }
 
   /* ── 概率模型 ─────────────────────────────────── */
-  function countRecent(id, now) {
-    var since = now - 7 * 86400 * 1000;
-    var n = 0;
-    for (var i = 0; i < state.history.length; i++) {
-      var h = state.history[i];
-      if (h.ts < since) break;
-      if (h.id === id) n++;
-    }
-    return n;
-  }
-
-  function weightOf(d, now) {
+  function weightOf(d) {
     if (d.affinity === -2) return 0;            // 讨厌：归零
     var cfg = state.settings;
     var w = 1;
     if (d.affinity === 1) w *= cfg.likeBoost;
     else if (d.affinity === -1) w *= cfg.dislikePenalty;
 
-    if (d.lastPick) {
-      var hours = Math.max(0, (now - d.lastPick) / 3600000);
-      var fresh = 1 - cfg.decay * Math.exp(-hours / Math.max(0.5, cfg.tauHours));
-      w *= Math.max(0.04, fresh);
+    // 抽中冷却：不按时间回升，只能靠「重置冷却」或改态度恢复
+    var picks = d.picks || 0;
+    if (picks > 0) {
+      var residual = clamp(Number(cfg.residual) || 0.18, 0.02, 1);
+      w *= Math.max(0.02, Math.pow(residual, picks));
     }
-    var recent = countRecent(d.id, now);
-    w *= 1 / (1 + cfg.freqPenalty * recent);
     return w;
   }
 
@@ -243,7 +239,7 @@
     renderPool();
     renderRecent();
     var p = pctAfter(d);
-    setTip('已记一次。它在接下来的权重里降到 ' + fmtPct(p) + '，会慢慢回升。');
+    setTip('已记一次。它的权重降到 ' + fmtPct(p) + '，不会自己回升。');
     $('btnDraw').querySelector('span').textContent = '再抽一个';
   }
 
@@ -407,8 +403,7 @@
     wrap.innerHTML = '';
     state.dishes.forEach(function (d) { wrap.appendChild(editRow(d)); });
     var s = state.settings;
-    $('setTau').value = s.tauHours;
-    $('setDecay').value = s.decay;
+    $('setResidual').value = s.residual;
     $('setLike').value = s.likeBoost;
     $('setDislike').value = s.dislikePenalty;
     dlgEdit.showModal();
@@ -483,8 +478,7 @@
     }
 
     var s = state.settings;
-    s.tauHours = clamp(Number($('setTau').value) || DEFAULT_SETTINGS.tauHours, 1, 168);
-    s.decay = clamp(Number($('setDecay').value), 0, 0.95);
+    s.residual = clamp(Number($('setResidual').value), 0.02, 1);
     s.likeBoost = clamp(Number($('setLike').value) || DEFAULT_SETTINGS.likeBoost, 1, 10);
     s.dislikePenalty = clamp(Number($('setDislike').value), 0.05, 1);
 
@@ -511,6 +505,20 @@
     dlgEdit.close();
   }
 
+  /* ── 重置冷却 ─────────────────────────────────── */
+  function resetCooldown() {
+    if (!confirm('把所有菜的抽中冷却清空？记录会保留，但每个菜回到常规权重。')) return;
+    state.dishes.forEach(function (d) { d.picks = 0; d.lastPick = 0; });
+    save();
+    renderPool();
+    if (currentId) {
+      var cur = state.dishes.find(function (d) { return d.id === currentId; });
+      if (cur) { showDish(cur, true); renderQuick(cur); }
+    }
+    setTip('冷却已清空，所有菜回到常规权重。');
+    dlgEdit.close();
+  }
+
   /* ── 导入导出 ─────────────────────────────────── */
   function doExport() {
     var data = { version: 1, exportedAt: new Date().toISOString(), dishes: state.dishes, settings: state.settings };
@@ -533,7 +541,7 @@
         var list = arr.map(normalizeDish).filter(function (d) { return d.name; });
         if (!list.length) throw new Error('empty');
         state.dishes = list;
-        if (raw && raw.settings) state.settings = Object.assign({}, DEFAULT_SETTINGS, state.settings, raw.settings);
+        if (raw && raw.settings) state.settings = normalizeSettings(raw.settings);
         currentId = null;
         save();
         renderPool();
@@ -588,6 +596,7 @@
     });
     $('btnSaveEdit').addEventListener('click', saveEditor);
     $('btnExport').addEventListener('click', doExport);
+    $('btnResetCool').addEventListener('click', resetCooldown);
     $('btnImport').addEventListener('click', function () { $('fileImport').click(); });
     $('fileImport').addEventListener('change', function (e) {
       var f = e.target.files && e.target.files[0];
