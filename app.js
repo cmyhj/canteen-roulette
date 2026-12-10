@@ -8,7 +8,8 @@
   var STORE_KEY = 'canteen-roulette-v1';
 
   var DEFAULT_SETTINGS = {
-    residual: 0.18      // 净计数每 +1，权重乘 0.18
+    residual: 0.35,     // 净计数每 +1，权重乘 0.35
+    ver: 2
   };
 
   // 示例菜单：南航将军路校区常见窗口。价格与楼层请按自己校区的实际情况改。
@@ -105,10 +106,13 @@
     var st = Object.assign({}, DEFAULT_SETTINGS, raw || {});
     // 旧版本存的是 decay(0.82)，换算成 residual(0.18)
     if (st.residual == null && typeof st.decay === 'number') st.residual = clamp(1 - st.decay, 0.02, 0.95);
+    // v1 的默认 0.18 太陡，喜欢菜吃完一次会掉到普通菜以下，统一升级到 0.35
+    if (!(raw && raw.ver) && Math.abs(Number(st.residual) - 0.18) < 1e-6) st.residual = DEFAULT_SETTINGS.residual;
+    st.ver = 2;
     delete st.decay;
     delete st.tauHours;
     delete st.freqPenalty;
-    delete st.likeBoost;      // 态度改用"目标频率"，不再用权重倍数
+    delete st.likeBoost;      // 态度改用"目标频率 + 倍数"，不再用单个权重系数
     delete st.dislikePenalty;
     return st;
   }
@@ -140,14 +144,21 @@
   }
 
   /* ── 概率模型 ─────────────────────────────────── */
-  var W_MAX = 6;        // 负计数（欠账）时的权重上限，避免"补课"过于暴冲
+  var W_MAX = 30;       // 权重上限（喜欢高等级 + 负计数时可能很大）
   var W_MIN = 0.0002;
+
+  // 态度倍数：喜欢 L 级 = (1 + 3L) 倍（4×、7×、10×…），不喜欢 = 0.5 倍，讨厌 = 0
+  function affBoost(a) {
+    if (a >= 1) return 1 + 3 * a;
+    if (a === -1) return 0.5;
+    return 1;
+  }
 
   function weightOf(d) {
     if (d.affinity === -2) return 0;            // 讨厌：归零
     var residual = Number(state.settings.residual);
     if (isNaN(residual)) residual = 0.18;
-    return clamp(Math.pow(clamp(residual, 0.01, 1), d.count || 0), W_MIN, W_MAX);
+    return clamp(affBoost(d.affinity) * Math.pow(clamp(residual, 0.01, 1), d.count || 0), W_MIN, W_MAX);
   }
 
   // 每轮结算扣多少 = 目标频率：喜欢 L 级 1+L/2，一般 1，不喜欢 0.5
@@ -291,7 +302,8 @@
     if (settled) {
       setTip('这 ' + cs.total + ' 个菜都抽过一遍了，按各自频率扣减计数（喜欢扣得多，多吃的保留）。现在第 ' + state.roundNo + ' 轮。');
     } else {
-      var shown = (Math.abs(d.count) % 1) ? d.count.toFixed(1) : String(d.count);
+      var shown = Math.max(0, d.count);
+      shown = (shown % 1) ? shown.toFixed(1) : String(shown);
       setTip('计数 +1（现为 ' + shown + '），概率 ' + fmtPct(p) + '；还差 ' + cs.pending + ' 个没结清。');
     }
     $('btnDraw').querySelector('span').textContent = '再抽一个';
@@ -416,11 +428,10 @@
 
       var tags = '';
       if (d.id === currentId) tags += '<i class="p-cur">刚抽中</i>';
-      var cn = d.count || 0;
-      if (Math.abs(cn) >= 0.05) {
-        var abs = Math.abs(cn);
-        var num = (abs % 1) ? abs.toFixed(1) : String(Math.round(abs));
-        tags += '<i class="p-cnt" title="净计数：抽中 +1，每轮按态度扣减">' + (cn > 0 ? '+' : '−') + num + '</i>';
+      var cn = Math.max(0, d.count || 0);
+      if (cn >= 0.05) {
+        var num = (cn % 1) ? cn.toFixed(1) : String(Math.round(cn));
+        tags += '<i class="p-cnt" title="净计数（欠账部分按 0 显示）">+' + num + '</i>';
       }
       if (d.affinity >= 1) tags += '<i class="p-like">喜欢 ×' + d.affinity + '</i>';
       else if (d.affinity === -2) tags += '<i class="p-hate">讨厌</i>';
