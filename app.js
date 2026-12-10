@@ -1,5 +1,6 @@
 /* 今天吃什么 · 食堂随机机
-   权重 = 态度系数 × 抽中冷却（每抽中一次再乘一次残留系数，不随时间回升）
+   权重 = 0.18^净计数，抽中 +1，每轮结算时按"目标频率"扣减：
+   喜欢 L 级每轮扣 1 + L/2（每两轮比普通菜多吃 L 次），不喜欢扣 0.5（少一次）。
    —— 讨厌则权重归零。 */
 (function () {
   'use strict';
@@ -7,9 +8,7 @@
   var STORE_KEY = 'canteen-roulette-v1';
 
   var DEFAULT_SETTINGS = {
-    residual: 0.18,      // 每抽中一次后残留的权重（0.18 = 只剩 18%）
-    likeBoost: 2.4,      // 喜欢加成
-    dislikePenalty: 0.3  // 不喜欢系数
+    residual: 0.18      // 净计数每 +1，权重乘 0.18
   };
 
   // 示例菜单：南航将军路校区常见窗口。价格与楼层请按自己校区的实际情况改。
@@ -83,16 +82,19 @@
   function normalizeDish(d) {
     var picks = Number(d.picks) || 0;
     var count;
-    if (d.count != null) count = Math.max(0, Math.floor(Number(d.count) || 0));
+    if (d.count != null) count = clamp(Number(d.count) || 0, -10, 50);
     else if (d.round != null) count = d.round ? 1 : 0;   // 上一版用 round 布尔
     else count = picks > 0 ? 1 : 0;                       // 更早的版本只有 picks
+    var aff = Math.round(Number(d.affinity) || 0);
+    if (aff > 10) aff = 10;
+    if (aff < -2) aff = -2;
     return {
       id: d.id || uid(),
       name: String(d.name || '').trim(),
       price: Number(d.price) || 0,
       shop: String(d.shop || '').trim(),
       address: String(d.address || '').trim(),
-      affinity: [-2, -1, 0, 1].indexOf(Number(d.affinity)) >= 0 ? Number(d.affinity) : 0,
+      affinity: aff,          // -2 讨厌 | -1 不喜欢 | 0 一般 | ≥1 喜欢 N 级
       lastPick: Number(d.lastPick) || 0,
       picks: picks,
       count: count
@@ -106,6 +108,8 @@
     delete st.decay;
     delete st.tauHours;
     delete st.freqPenalty;
+    delete st.likeBoost;      // 态度改用"目标频率"，不再用权重倍数
+    delete st.dislikePenalty;
     return st;
   }
 
@@ -136,37 +140,37 @@
   }
 
   /* ── 概率模型 ─────────────────────────────────── */
+  var W_MAX = 6;        // 负计数（欠账）时的权重上限，避免"补课"过于暴冲
+  var W_MIN = 0.0002;
+
   function weightOf(d) {
     if (d.affinity === -2) return 0;            // 讨厌：归零
-    var cfg = state.settings;
-    var w = 1;
-    if (d.affinity === 1) w *= cfg.likeBoost;
-    else if (d.affinity === -1) w *= cfg.dislikePenalty;
-
-    // 抽得越多权重越低；每轮结束时全体计数 -1，多抽的次数保留
-    var n = d.count || 0;
-    if (n > 0) {
-      var residual = Number(cfg.residual);
-      if (isNaN(residual)) residual = 0.18;
-      var f = Math.pow(clamp(residual, 0, 1), n);
-      w *= f > 0 ? Math.max(0.0002, f) : 0;
-    }
-    return w;
+    var residual = Number(state.settings.residual);
+    if (isNaN(residual)) residual = 0.18;
+    return clamp(Math.pow(clamp(residual, 0.01, 1), d.count || 0), W_MIN, W_MAX);
   }
 
-  // 所有可抽的菜都至少抽中过一次 → 全体计数 -1（不是清零）
+  // 每轮结算扣多少 = 目标频率：喜欢 L 级 1+L/2，一般 1，不喜欢 0.5
+  function settleAmount(d) {
+    var a = d.affinity;
+    if (a >= 1) return 1 + a / 2;
+    if (a === -1) return 0.5;
+    return 1;
+  }
+
+  // 所有可抽的菜都至少抽中过一次 → 各自按目标频率扣减计数
   function settleRound() {
     var pool = state.dishes.filter(function (d) { return d.affinity !== -2; });
     if (!pool.length) return false;
     for (var i = 0; i < pool.length; i++) if ((pool[i].count || 0) < 1) return false;
-    pool.forEach(function (d) { d.count = Math.max(0, (d.count || 0) - 1); });
+    pool.forEach(function (d) { d.count = (d.count || 0) - settleAmount(d); });
     state.roundNo = (Number(state.roundNo) || 1) + 1;
     return true;
   }
 
   function countStats() {
     var pool = state.dishes.filter(function (d) { return d.affinity !== -2; });
-    var pending = pool.filter(function (d) { return (d.count || 0) === 0; }).length;
+    var pending = pool.filter(function (d) { return (d.count || 0) < 1; }).length;
     return { total: pool.length, pending: pending };
   }
 
@@ -285,9 +289,10 @@
     var p = pctAfter(d);
     var cs = countStats();
     if (settled) {
-      setTip('这 ' + cs.total + ' 个菜都抽过一遍了，计数整体 -1（多抽的保留）。现在第 ' + state.roundNo + ' 轮。');
+      setTip('这 ' + cs.total + ' 个菜都抽过一遍了，按各自频率扣减计数（喜欢扣得多，多吃的保留）。现在第 ' + state.roundNo + ' 轮。');
     } else {
-      setTip('计数 +1（现为 ' + d.count + '），概率 ' + fmtPct(p) + '；还差 ' + cs.pending + ' 个菜没抽到。');
+      var shown = (Math.abs(d.count) % 1) ? d.count.toFixed(1) : String(d.count);
+      setTip('计数 +1（现为 ' + shown + '），概率 ' + fmtPct(p) + '；还差 ' + cs.pending + ' 个没结清。');
     }
     $('btnDraw').querySelector('span').textContent = '再抽一个';
   }
@@ -299,6 +304,13 @@
     return pctOf(weightOf(d, now), total);
   }
 
+  function affLabel(a) {
+    if (a === -2) return '讨厌';
+    if (a === -1) return '不喜欢';
+    if (a >= 1) return '喜欢 ×' + a;
+    return '一般';
+  }
+
   function showDish(d, picked) {
     var slot = $('slot');
     slot.dataset.state = picked ? 'picked' : 'idle';
@@ -307,14 +319,13 @@
     $('slotShop').textContent = d.shop || '—';
     $('slotAddr').textContent = d.address || '';
     $('slotPrice').textContent = '¥' + fmtPrice(d.price);
-    var marks = { 1: '喜欢', 0: '一般', '-1': '不喜欢', '-2': '讨厌' };
     var note = '';
     if (d.affinity === -2) note = '已排除';
     else {
       var p = pctAfter(d);
       note = p > 0 ? '下次概率 ' + fmtPct(p) : '本轮已抽过';
     }
-    $('slotFoot').textContent = picked ? '态度：' + marks[d.affinity] + ' · ' + note : '';
+    $('slotFoot').textContent = picked ? '态度：' + affLabel(d.affinity) + ' · ' + note : '';
   }
 
   /* ── 抽中后的态度快捷键 ───────────────────────── */
@@ -333,10 +344,14 @@
       var b = document.createElement('button');
       b.className = 'qbtn';
       b.type = 'button';
-      b.setAttribute('aria-pressed', String(d.affinity === a.v));
-      b.innerHTML = '<span class="ico">' + a.ico + '</span><span>' + a.label + '</span>';
+      var on = a.v === 1 ? d.affinity >= 1 : d.affinity === a.v;
+      b.setAttribute('aria-pressed', String(on));
+      var label = a.label;
+      if (a.v === 1 && d.affinity >= 1) label = '喜欢 ×' + d.affinity;
+      b.innerHTML = '<span class="ico">' + a.ico + '</span><span>' + label + '</span>';
       b.addEventListener('click', function () {
-        setAffinity(d.id, a.v);
+        if (a.v === 1) setAffinity(d.id, d.affinity >= 1 ? Math.min(10, d.affinity + 1) : 1);
+        else setAffinity(d.id, a.v);
       });
       box.appendChild(b);
     });
@@ -350,12 +365,10 @@
     if (currentId === id) {
       showDish(d, true);
       renderQuick(d);
-      setTip(
-        v === -2 ? '「' + d.name + '」已排除，不会再抽到。'
-          : v === 1 ? '「' + d.name + '」权重 ×' + state.settings.likeBoost + '。'
-            : v === -1 ? '「' + d.name + '」权重 ×' + state.settings.dislikePenalty + '。'
-              : '「' + d.name + '」恢复常规权重。'
-      );
+      if (v === -2) setTip('「' + d.name + '」已排除，不会再抽到。');
+      else if (v === -1) setTip('「' + d.name + '」每两轮吃 1 次（普通菜 2 次）。');
+      else if (v >= 1) setTip('「' + d.name + '」喜欢 ×' + v + '：每两轮吃 ' + (2 + v) + ' 次（普通菜 2 次）。');
+      else setTip('「' + d.name + '」回到常规：每两轮 2 次。');
     }
     renderPool();
   }
@@ -403,8 +416,13 @@
 
       var tags = '';
       if (d.id === currentId) tags += '<i class="p-cur">刚抽中</i>';
-      if (d.count > 0) tags += '<i class="p-cnt" title="净计数：每轮结束全体 -1，多抽的会保留">+' + d.count + '</i>';
-      if (d.affinity === 1) tags += '<i class="p-like">喜欢</i>';
+      var cn = d.count || 0;
+      if (Math.abs(cn) >= 0.05) {
+        var abs = Math.abs(cn);
+        var num = (abs % 1) ? abs.toFixed(1) : String(Math.round(abs));
+        tags += '<i class="p-cnt" title="净计数：抽中 +1，每轮按态度扣减">' + (cn > 0 ? '+' : '−') + num + '</i>';
+      }
+      if (d.affinity >= 1) tags += '<i class="p-like">喜欢 ×' + d.affinity + '</i>';
       else if (d.affinity === -2) tags += '<i class="p-hate">讨厌</i>';
       else if (d.affinity === -1) tags += '<i class="p-hate" style="color:#9aa1af">不喜欢</i>';
 
@@ -459,8 +477,6 @@
     state.dishes.forEach(function (d) { wrap.appendChild(editRow(d)); });
     var s = state.settings;
     $('setResidual').value = s.residual;
-    $('setLike').value = s.likeBoost;
-    $('setDislike').value = s.dislikePenalty;
     dlgEdit.showModal();
   }
 
@@ -485,7 +501,9 @@
 
     var sel = document.createElement('select');
     sel.className = 'f-aff';
-    [['1', '喜欢'], ['0', '一般'], ['-1', '不喜欢'], ['-2', '讨厌']].forEach(function (o) {
+    var opts = [['-2', '讨厌'], ['-1', '不喜欢'], ['0', '一般']];
+    for (var lv = 1; lv <= 6; lv++) opts.push([String(lv), '喜欢 ×' + lv]);
+    opts.forEach(function (o) {
       var opt = document.createElement('option');
       opt.value = o[0];
       opt.textContent = o[1];
@@ -534,9 +552,7 @@
     }
 
     var s = state.settings;
-    s.residual = clamp(Number($('setResidual').value), 0.02, 1);
-    s.likeBoost = clamp(Number($('setLike').value) || DEFAULT_SETTINGS.likeBoost, 1, 10);
-    s.dislikePenalty = clamp(Number($('setDislike').value), 0.05, 1);
+    s.residual = clamp(Number($('setResidual').value), 0.01, 1);
 
     state.dishes = next;
     save();

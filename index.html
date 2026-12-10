@@ -54,7 +54,7 @@
       <h2>候选与概率</h2>
       <span class="count" id="poolCount"></span>
     </div>
-    <p class="panel-note">条越短 = 抽中次数越多（+n 是超出部分）</p>
+    <p class="panel-note">条越短 = 净计数越高；♥×n 是喜欢级数</p>
     <input id="search" class="search" type="search" placeholder="搜菜名、食堂、地址" autocomplete="off" />
     <ul class="pool" id="pool"></ul>
   </aside>
@@ -63,7 +63,7 @@
 <footer class="foot">
   <span>数据只存在这台设备的浏览器里</span>
   <span class="dot">·</span>
-  <span>抽得越多权重越低；每轮结束计数整体 -1，多抽的保留</span>
+  <span>抽得越多权重越低；每轮按态度扣减计数（喜欢 ×n 每两轮吃 2+n 次）</span>
 </footer>
 
 <!-- 编辑菜单 -->
@@ -83,11 +83,9 @@
     <details class="adv">
       <summary>高级设置</summary>
       <div class="adv-grid">
-        <label>抽中 1 次后的权重<input id="setResidual" type="number" min="0" max="1" step="0.05" /></label>
-        <label>喜欢加成（倍）<input id="setLike" type="number" min="1" max="10" step="0.1" /></label>
-        <label>不喜欢系数<input id="setDislike" type="number" min="0.05" max="1" step="0.05" /></label>
+        <label>计数每 +1 的权重倍率<input id="setResidual" type="number" min="0.01" max="1" step="0.01" /></label>
       </div>
-      <p class="row-help">0.18 = 抽中 1 次剩 18%、2 次剩 3.2%（0.18ⁿ）；设 0 就是抽过就抽不到。等每个菜都至少抽中一次，全体计数 -1（多抽的保留，不会全部清零）。</p>
+      <p class="row-help">默认 0.18：净计数每 +1，权重乘 0.18。喜欢等级影响的是<b>长期频率</b>，不是权重倍数 —— 喜欢 ×1 每两轮吃 3 次，×2 吃 4 次；不喜欢每两轮吃 1 次；讨厌直接排除。</p>
     </details>
 
     <div class="io">
