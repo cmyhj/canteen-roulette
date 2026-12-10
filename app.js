@@ -70,16 +70,18 @@
         address: r[3],
         affinity: 0,   // 0 一般 | 1 喜欢 | -1 不喜欢 | -2 讨厌
         lastPick: 0,
-        picks: 0
+        picks: 0,
+        round: 0       // 本轮是否已经抽过
       };
     });
   }
 
   function seedState() {
-    return { version: 1, dishes: seedDishes(), history: [], settings: Object.assign({}, DEFAULT_SETTINGS) };
+    return { version: 1, roundNo: 1, dishes: seedDishes(), history: [], settings: Object.assign({}, DEFAULT_SETTINGS) };
   }
 
   function normalizeDish(d) {
+    var picks = Number(d.picks) || 0;
     return {
       id: d.id || uid(),
       name: String(d.name || '').trim(),
@@ -88,7 +90,9 @@
       address: String(d.address || '').trim(),
       affinity: [-2, -1, 0, 1].indexOf(Number(d.affinity)) >= 0 ? Number(d.affinity) : 0,
       lastPick: Number(d.lastPick) || 0,
-      picks: Number(d.picks) || 0
+      picks: picks,
+      // 旧存档没有 round 字段：抽过就算本轮已抽
+      round: d.round != null ? (d.round ? 1 : 0) : (picks > 0 ? 1 : 0)
     };
   }
 
@@ -110,6 +114,7 @@
       if (!s || !Array.isArray(s.dishes) || !s.dishes.length) return seedState();
       return {
         version: 1,
+        roundNo: Number(s.roundNo) || 1,
         dishes: s.dishes.map(normalizeDish).filter(function (d) { return d.name; }),
         history: Array.isArray(s.history) ? s.history.slice(0, 300) : [],
         settings: normalizeSettings(s.settings)
@@ -135,13 +140,27 @@
     if (d.affinity === 1) w *= cfg.likeBoost;
     else if (d.affinity === -1) w *= cfg.dislikePenalty;
 
-    // 抽中冷却：不按时间回升，只能靠「重置冷却」或改态度恢复
-    var picks = d.picks || 0;
-    if (picks > 0) {
-      var residual = clamp(Number(cfg.residual) || 0.18, 0.02, 1);
-      w *= Math.max(0.02, Math.pow(residual, picks));
+    // 本轮已经抽过的降权；等全部菜都抽过一轮，再统一开始新一轮
+    if (d.round) {
+      var residual = Number(cfg.residual);
+      if (isNaN(residual)) residual = 0.18;
+      w *= clamp(residual, 0, 1);
     }
     return w;
+  }
+
+  function roundStats() {
+    var pool = state.dishes.filter(function (d) { return d.affinity !== -2; });
+    var done = pool.filter(function (d) { return d.round; }).length;
+    return { total: pool.length, done: done, complete: pool.length > 0 && done >= pool.length };
+  }
+
+  function startNewRound() {
+    state.dishes.forEach(function (d) { d.round = 0; });
+    state.roundNo = (Number(state.roundNo) || 1) + 1;
+    save();
+    renderPool();
+    return state.roundNo;
   }
 
   function weightsNow() {
@@ -186,6 +205,11 @@
 
   function roll() {
     if (rolling) return;
+    // 上一轮全部吃过了：这一抽自动开始新一轮
+    if (roundStats().complete) {
+      var no = startNewRound();
+      setTip('上一轮已经吃遍了，这是第 ' + no + ' 轮。');
+    }
     var list = available();
     if (!list.length) {
       if (!state.dishes.length) { setTip('菜单是空的，先去「编辑菜单」加几个菜。'); openEditor(); }
@@ -229,6 +253,7 @@
 
     d.lastPick = Date.now();
     d.picks = (d.picks || 0) + 1;
+    d.round = 1;
     state.history.unshift({ id: d.id, name: d.name, shop: d.shop, ts: d.lastPick });
     state.history = state.history.slice(0, 300);
     save();
@@ -238,8 +263,15 @@
     renderQuick(d);
     renderPool();
     renderRecent();
+
+    var st = roundStats();
     var p = pctAfter(d);
-    setTip('已记一次。它的权重降到 ' + fmtPct(p) + '，不会自己回升。');
+    if (st.complete) {
+      setTip('本轮 ' + st.total + ' 个菜全部吃过了。下一抽开始第 ' + ((Number(state.roundNo) || 1) + 1) + ' 轮。');
+    } else {
+      setTip('本轮进度 ' + st.done + '/' + st.total +
+        (p > 0 ? '，它的权重降到 ' + fmtPct(p) + '。' : '，本轮不会再抽到它。'));
+    }
     $('btnDraw').querySelector('span').textContent = '再抽一个';
   }
 
@@ -259,9 +291,13 @@
     $('slotAddr').textContent = d.address || '';
     $('slotPrice').textContent = '¥' + fmtPrice(d.price);
     var marks = { 1: '喜欢', 0: '一般', '-1': '不喜欢', '-2': '讨厌' };
-    $('slotFoot').textContent = picked
-      ? '态度：' + marks[d.affinity] + ' · 下次概率 ' + fmtPct(pctAfter(d))
-      : '';
+    var note = '';
+    if (d.affinity === -2) note = '已排除';
+    else {
+      var p = pctAfter(d);
+      note = p > 0 ? '下次概率 ' + fmtPct(p) : '本轮已抽过';
+    }
+    $('slotFoot').textContent = picked ? '态度：' + marks[d.affinity] + ' · ' + note : '';
   }
 
   /* ── 抽中后的态度快捷键 ───────────────────────── */
@@ -328,7 +364,8 @@
       return (x.d.name + ' ' + x.d.shop + ' ' + x.d.address).toLowerCase().indexOf(q) >= 0;
     });
 
-    $('poolCount').textContent = state.dishes.length + ' 个菜';
+    var rs = roundStats();
+    $('poolCount').textContent = '第 ' + (Number(state.roundNo) || 1) + ' 轮 · ' + rs.done + '/' + rs.total;
     ul.innerHTML = '';
 
     if (!visible.length) {
@@ -468,7 +505,8 @@
         address: row.querySelector('.f-addr').value.trim(),
         affinity: Number(row.querySelector('.f-aff').value),
         lastPick: old ? old.lastPick : 0,
-        picks: old ? old.picks : 0
+        picks: old ? old.picks : 0,
+        round: old ? old.round : 0
       }));
     });
 
@@ -505,17 +543,15 @@
     dlgEdit.close();
   }
 
-  /* ── 重置冷却 ─────────────────────────────────── */
+  /* ── 新一轮 ───────────────────────────────────── */
   function resetCooldown() {
-    if (!confirm('把所有菜的抽中冷却清空？记录会保留，但每个菜回到常规权重。')) return;
-    state.dishes.forEach(function (d) { d.picks = 0; d.lastPick = 0; });
-    save();
-    renderPool();
+    if (!confirm('现在开始新一轮？所有菜回到常规权重，本轮进度清零（抽取记录保留）。')) return;
+    var no = startNewRound();
     if (currentId) {
       var cur = state.dishes.find(function (d) { return d.id === currentId; });
       if (cur) { showDish(cur, true); renderQuick(cur); }
     }
-    setTip('冷却已清空，所有菜回到常规权重。');
+    setTip('已开始第 ' + no + ' 轮，所有菜回到常规权重。');
     dlgEdit.close();
   }
 
@@ -622,9 +658,10 @@
       openEditor();
     });
     $('btnClearHistory').addEventListener('click', function () {
-      if (!confirm('清空抽取记录？冷却状态也会跟着重置。')) return;
+      if (!confirm('清空抽取记录？本轮进度也会一起清零。')) return;
       state.history = [];
-      state.dishes.forEach(function (d) { d.lastPick = 0; d.picks = 0; });
+      state.dishes.forEach(function (d) { d.lastPick = 0; d.picks = 0; d.round = 0; });
+      state.roundNo = 1;
       save();
       openHistory();
       renderPool();
@@ -649,7 +686,7 @@
     bind();
     renderPool();
     renderRecent();
-    setTip('共 ' + state.dishes.length + ' 个候选。按空格或点按钮开始。');
+    setTip('第 ' + (Number(state.roundNo) || 1) + ' 轮 · 共 ' + state.dishes.length + ' 个候选，按空格或点按钮开始。');
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
