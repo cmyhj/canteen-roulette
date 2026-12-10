@@ -70,8 +70,8 @@
         address: r[3],
         affinity: 0,   // 0 一般 | 1 喜欢 | -1 不喜欢 | -2 讨厌
         lastPick: 0,
-        picks: 0,
-        round: 0       // 本轮是否已经抽过
+        picks: 0,      // 历史抽中总次数
+        count: 0       // 净计数：每轮结束整体 -1，多余次数保留
       };
     });
   }
@@ -82,6 +82,10 @@
 
   function normalizeDish(d) {
     var picks = Number(d.picks) || 0;
+    var count;
+    if (d.count != null) count = Math.max(0, Math.floor(Number(d.count) || 0));
+    else if (d.round != null) count = d.round ? 1 : 0;   // 上一版用 round 布尔
+    else count = picks > 0 ? 1 : 0;                       // 更早的版本只有 picks
     return {
       id: d.id || uid(),
       name: String(d.name || '').trim(),
@@ -91,8 +95,7 @@
       affinity: [-2, -1, 0, 1].indexOf(Number(d.affinity)) >= 0 ? Number(d.affinity) : 0,
       lastPick: Number(d.lastPick) || 0,
       picks: picks,
-      // 旧存档没有 round 字段：抽过就算本轮已抽
-      round: d.round != null ? (d.round ? 1 : 0) : (picks > 0 ? 1 : 0)
+      count: count
     };
   }
 
@@ -140,27 +143,38 @@
     if (d.affinity === 1) w *= cfg.likeBoost;
     else if (d.affinity === -1) w *= cfg.dislikePenalty;
 
-    // 本轮已经抽过的降权；等全部菜都抽过一轮，再统一开始新一轮
-    if (d.round) {
+    // 抽得越多权重越低；每轮结束时全体计数 -1，多抽的次数保留
+    var n = d.count || 0;
+    if (n > 0) {
       var residual = Number(cfg.residual);
       if (isNaN(residual)) residual = 0.18;
-      w *= clamp(residual, 0, 1);
+      var f = Math.pow(clamp(residual, 0, 1), n);
+      w *= f > 0 ? Math.max(0.0002, f) : 0;
     }
     return w;
   }
 
-  function roundStats() {
+  // 所有可抽的菜都至少抽中过一次 → 全体计数 -1（不是清零）
+  function settleRound() {
     var pool = state.dishes.filter(function (d) { return d.affinity !== -2; });
-    var done = pool.filter(function (d) { return d.round; }).length;
-    return { total: pool.length, done: done, complete: pool.length > 0 && done >= pool.length };
+    if (!pool.length) return false;
+    for (var i = 0; i < pool.length; i++) if ((pool[i].count || 0) < 1) return false;
+    pool.forEach(function (d) { d.count = Math.max(0, (d.count || 0) - 1); });
+    state.roundNo = (Number(state.roundNo) || 1) + 1;
+    return true;
   }
 
-  function startNewRound() {
-    state.dishes.forEach(function (d) { d.round = 0; });
-    state.roundNo = (Number(state.roundNo) || 1) + 1;
+  function countStats() {
+    var pool = state.dishes.filter(function (d) { return d.affinity !== -2; });
+    var pending = pool.filter(function (d) { return (d.count || 0) === 0; }).length;
+    return { total: pool.length, pending: pending };
+  }
+
+  function resetCounts() {
+    state.dishes.forEach(function (d) { d.count = 0; });
+    state.roundNo = 1;
     save();
     renderPool();
-    return state.roundNo;
   }
 
   function weightsNow() {
@@ -205,12 +219,13 @@
 
   function roll() {
     if (rolling) return;
-    // 上一轮全部吃过了：这一抽自动开始新一轮
-    if (roundStats().complete) {
-      var no = startNewRound();
-      setTip('上一轮已经吃遍了，这是第 ' + no + ' 轮。');
-    }
     var list = available();
+    // 残留权重设成 0 时，一轮抽满会没有候选：先结算再重试
+    if (!list.length && settleRound()) {
+      save();
+      renderPool();
+      list = available();
+    }
     if (!list.length) {
       if (!state.dishes.length) { setTip('菜单是空的，先去「编辑菜单」加几个菜。'); openEditor(); }
       else setTip('所有菜都被标成「讨厌」了，先在下面放开几个。');
@@ -253,9 +268,12 @@
 
     d.lastPick = Date.now();
     d.picks = (d.picks || 0) + 1;
-    d.round = 1;
+    d.count = (d.count || 0) + 1;
     state.history.unshift({ id: d.id, name: d.name, shop: d.shop, ts: d.lastPick });
     state.history = state.history.slice(0, 300);
+
+    // 全部菜都至少抽中过一次 → 全体计数 -1
+    var settled = settleRound();
     save();
 
     currentId = d.id;
@@ -264,13 +282,12 @@
     renderPool();
     renderRecent();
 
-    var st = roundStats();
     var p = pctAfter(d);
-    if (st.complete) {
-      setTip('本轮 ' + st.total + ' 个菜全部吃过了。下一抽开始第 ' + ((Number(state.roundNo) || 1) + 1) + ' 轮。');
+    var cs = countStats();
+    if (settled) {
+      setTip('这 ' + cs.total + ' 个菜都抽过一遍了，计数整体 -1（多抽的保留）。现在第 ' + state.roundNo + ' 轮。');
     } else {
-      setTip('本轮进度 ' + st.done + '/' + st.total +
-        (p > 0 ? '，它的权重降到 ' + fmtPct(p) + '。' : '，本轮不会再抽到它。'));
+      setTip('计数 +1（现为 ' + d.count + '），概率 ' + fmtPct(p) + '；还差 ' + cs.pending + ' 个菜没抽到。');
     }
     $('btnDraw').querySelector('span').textContent = '再抽一个';
   }
@@ -364,8 +381,8 @@
       return (x.d.name + ' ' + x.d.shop + ' ' + x.d.address).toLowerCase().indexOf(q) >= 0;
     });
 
-    var rs = roundStats();
-    $('poolCount').textContent = '第 ' + (Number(state.roundNo) || 1) + ' 轮 · ' + rs.done + '/' + rs.total;
+    var cs = countStats();
+    $('poolCount').textContent = '第 ' + (Number(state.roundNo) || 1) + ' 轮 · 待抽 ' + cs.pending + ' 个';
     ul.innerHTML = '';
 
     if (!visible.length) {
@@ -386,6 +403,7 @@
 
       var tags = '';
       if (d.id === currentId) tags += '<i class="p-cur">刚抽中</i>';
+      if (d.count > 0) tags += '<i class="p-cnt" title="净计数：每轮结束全体 -1，多抽的会保留">+' + d.count + '</i>';
       if (d.affinity === 1) tags += '<i class="p-like">喜欢</i>';
       else if (d.affinity === -2) tags += '<i class="p-hate">讨厌</i>';
       else if (d.affinity === -1) tags += '<i class="p-hate" style="color:#9aa1af">不喜欢</i>';
@@ -506,7 +524,7 @@
         affinity: Number(row.querySelector('.f-aff').value),
         lastPick: old ? old.lastPick : 0,
         picks: old ? old.picks : 0,
-        round: old ? old.round : 0
+        count: old ? old.count : 0
       }));
     });
 
@@ -543,15 +561,15 @@
     dlgEdit.close();
   }
 
-  /* ── 新一轮 ───────────────────────────────────── */
+  /* ── 计数归零 ─────────────────────────────────── */
   function resetCooldown() {
-    if (!confirm('现在开始新一轮？所有菜回到常规权重，本轮进度清零（抽取记录保留）。')) return;
-    var no = startNewRound();
+    if (!confirm('把所有菜的计数清零、回到第 1 轮？抽取记录保留。')) return;
+    resetCounts();
     if (currentId) {
       var cur = state.dishes.find(function (d) { return d.id === currentId; });
       if (cur) { showDish(cur, true); renderQuick(cur); }
     }
-    setTip('已开始第 ' + no + ' 轮，所有菜回到常规权重。');
+    setTip('计数已清零，所有菜回到常规权重。');
     dlgEdit.close();
   }
 
@@ -658,9 +676,9 @@
       openEditor();
     });
     $('btnClearHistory').addEventListener('click', function () {
-      if (!confirm('清空抽取记录？本轮进度也会一起清零。')) return;
+      if (!confirm('清空抽取记录？计数也会一起清零。')) return;
       state.history = [];
-      state.dishes.forEach(function (d) { d.lastPick = 0; d.picks = 0; d.round = 0; });
+      state.dishes.forEach(function (d) { d.lastPick = 0; d.picks = 0; d.count = 0; });
       state.roundNo = 1;
       save();
       openHistory();

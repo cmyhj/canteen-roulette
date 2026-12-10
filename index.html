@@ -54,7 +54,7 @@
       <h2>候选与概率</h2>
       <span class="count" id="poolCount"></span>
     </div>
-    <p class="panel-note">条越短 = 本轮抽过 / 越不喜欢</p>
+    <p class="panel-note">条越短 = 抽中次数越多（+n 是超出部分）</p>
     <input id="search" class="search" type="search" placeholder="搜菜名、食堂、地址" autocomplete="off" />
     <ul class="pool" id="pool"></ul>
   </aside>
@@ -63,7 +63,7 @@
 <footer class="foot">
   <span>数据只存在这台设备的浏览器里</span>
   <span class="dot">·</span>
-  <span>本轮抽过的降权，全部吃过一遍自动开新一轮</span>
+  <span>抽得越多权重越低；每轮结束计数整体 -1，多抽的保留</span>
 </footer>
 
 <!-- 编辑菜单 -->
@@ -83,15 +83,15 @@
     <details class="adv">
       <summary>高级设置</summary>
       <div class="adv-grid">
-        <label>本轮抽过后的权重<input id="setResidual" type="number" min="0" max="1" step="0.05" /></label>
+        <label>抽中 1 次后的权重<input id="setResidual" type="number" min="0" max="1" step="0.05" /></label>
         <label>喜欢加成（倍）<input id="setLike" type="number" min="1" max="10" step="0.1" /></label>
         <label>不喜欢系数<input id="setDislike" type="number" min="0.05" max="1" step="0.05" /></label>
       </div>
-      <p class="row-help">默认 0.18 = 本轮抽过的菜只剩 18% 权重（基本不会重复）；设成 0 就是本轮彻底不重复。等所有菜都抽过一遍，自动开始新一轮，权重全部回满。</p>
+      <p class="row-help">0.18 = 抽中 1 次剩 18%、2 次剩 3.2%（0.18ⁿ）；设 0 就是抽过就抽不到。等每个菜都至少抽中一次，全体计数 -1（多抽的保留，不会全部清零）。</p>
     </details>
 
     <div class="io">
-      <button class="btn ghost" id="btnResetCool" type="button">开始新一轮</button>
+      <button class="btn ghost" id="btnResetCool" type="button">计数清零</button>
       <button class="btn ghost" id="btnExport" type="button">导出 JSON</button>
       <button class="btn ghost" id="btnImport" type="button">导入 JSON</button>
       <button class="btn danger" id="btnSeed" type="button">恢复示例数据</button>
