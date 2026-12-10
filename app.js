@@ -1,0 +1,648 @@
+/* 今天吃什么 · 食堂随机机
+   权重 = 态度系数 × 新鲜度(冷却) × 7 天重复惩罚
+   —— 抽中后新鲜度骤降，随时间指数量回升；讨厌则权重归零。 */
+(function () {
+  'use strict';
+
+  var STORE_KEY = 'canteen-roulette-v1';
+
+  var DEFAULT_SETTINGS = {
+    tauHours: 12,        // 冷却恢复时长（小时）
+    decay: 0.82,         // 抽中后残留系数：越小冷却越狠
+    likeBoost: 2.4,      // 喜欢加成
+    dislikePenalty: 0.3, // 不喜欢系数
+    freqPenalty: 0.08    // 7 天内重复次数惩罚
+  };
+
+  // 示例菜单：南航将军路校区常见窗口。价格与楼层请按自己校区的实际情况改。
+  var SEED = [
+    ['红烧肉盖饭', 15, '一食堂 · 二楼', '将军路校区 一食堂'],
+    ['番茄鸡蛋面', 10, '一食堂 · 一楼', '将军路校区 一食堂'],
+    ['小馄饨', 8, '一食堂 · 一楼', '将军路校区 一食堂'],
+    ['鸡蛋灌饼', 6, '一食堂 · 一楼', '将军路校区 一食堂'],
+    ['凉皮 + 肉夹馍', 13, '一食堂 · 一楼', '将军路校区 一食堂'],
+    ['黄焖鸡米饭', 16, '二食堂 · 二楼', '将军路校区 二食堂'],
+    ['麻辣香锅', 22, '二食堂 · 三楼', '将军路校区 二食堂'],
+    ['小笼包 + 豆浆', 9, '二食堂 · 一楼', '将军路校区 二食堂'],
+    ['蛋炒饭 + 紫菜汤', 11, '二食堂 · 一楼', '将军路校区 二食堂'],
+    ['烤鱼饭', 26, '二食堂 · 三楼', '将军路校区 二食堂'],
+    ['铁板饭', 15, '三食堂 · 一楼', '将军路校区 三食堂'],
+    ['石锅拌饭', 18, '三食堂 · 二楼', '将军路校区 三食堂'],
+    ['酸菜鱼套餐', 24, '三食堂 · 二楼', '将军路校区 三食堂'],
+    ['卤肉饭', 14, '三食堂 · 一楼', '将军路校区 三食堂'],
+    ['鸡排饭', 14, '四食堂 · 一楼', '将军路校区 四食堂'],
+    ['砂锅粥', 12, '四食堂 · 一楼', '将军路校区 四食堂'],
+    ['猪脚饭', 17, '四食堂 · 二楼', '将军路校区 四食堂'],
+    ['麻辣烫', 18, '五食堂 · 二楼', '将军路校区 五食堂'],
+    ['冒菜', 20, '五食堂 · 二楼', '将军路校区 五食堂'],
+    ['咖喱鸡饭', 15, '五食堂 · 一楼', '将军路校区 五食堂'],
+    ['牛肉拉面', 14, '清真食堂', '将军路校区 清真食堂'],
+    ['手抓饭', 16, '清真食堂', '将军路校区 清真食堂'],
+    ['兰州炒面片', 15, '清真食堂', '将军路校区 清真食堂'],
+    ['自助套餐', 18, '教工餐厅', '将军路校区 教工餐厅']
+  ];
+
+  /* ── 工具 ─────────────────────────────────────── */
+  function $(id) { return document.getElementById(id); }
+  function uid() { return 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
+  function clamp(n, min, max) { return Math.min(max, Math.max(min, n)); }
+  function fmtPrice(p) {
+    var n = Number(p) || 0;
+    return Number.isInteger(n) ? String(n) : n.toFixed(1);
+  }
+  function relTime(ts) {
+    var s = (Date.now() - ts) / 1000;
+    if (s < 60) return '刚刚';
+    if (s < 3600) return Math.floor(s / 60) + ' 分钟前';
+    if (s < 86400) return Math.floor(s / 3600) + ' 小时前';
+    if (s < 86400 * 7) return Math.floor(s / 86400) + ' 天前';
+    return new Date(ts).toLocaleDateString('zh-CN');
+  }
+
+  /* ── 状态 ─────────────────────────────────────── */
+  var state = loadState();
+
+  function seedDishes() {
+    return SEED.map(function (r) {
+      return {
+        id: uid(),
+        name: r[0],
+        price: r[1],
+        shop: r[2],
+        address: r[3],
+        affinity: 0,   // 0 一般 | 1 喜欢 | -1 不喜欢 | -2 讨厌
+        lastPick: 0,
+        picks: 0
+      };
+    });
+  }
+
+  function seedState() {
+    return { version: 1, dishes: seedDishes(), history: [], settings: Object.assign({}, DEFAULT_SETTINGS) };
+  }
+
+  function normalizeDish(d) {
+    return {
+      id: d.id || uid(),
+      name: String(d.name || '').trim(),
+      price: Number(d.price) || 0,
+      shop: String(d.shop || '').trim(),
+      address: String(d.address || '').trim(),
+      affinity: [-2, -1, 0, 1].indexOf(Number(d.affinity)) >= 0 ? Number(d.affinity) : 0,
+      lastPick: Number(d.lastPick) || 0,
+      picks: Number(d.picks) || 0
+    };
+  }
+
+  function loadState() {
+    try {
+      var raw = localStorage.getItem(STORE_KEY);
+      if (!raw) return seedState();
+      var s = JSON.parse(raw);
+      if (!s || !Array.isArray(s.dishes) || !s.dishes.length) return seedState();
+      return {
+        version: 1,
+        dishes: s.dishes.map(normalizeDish).filter(function (d) { return d.name; }),
+        history: Array.isArray(s.history) ? s.history.slice(0, 300) : [],
+        settings: Object.assign({}, DEFAULT_SETTINGS, s.settings || {})
+      };
+    } catch (e) {
+      return seedState();
+    }
+  }
+
+  function save() {
+    try {
+      localStorage.setItem(STORE_KEY, JSON.stringify(state));
+    } catch (e) {
+      /* 存储满了也不该让界面卡死 */
+    }
+  }
+
+  /* ── 概率模型 ─────────────────────────────────── */
+  function countRecent(id, now) {
+    var since = now - 7 * 86400 * 1000;
+    var n = 0;
+    for (var i = 0; i < state.history.length; i++) {
+      var h = state.history[i];
+      if (h.ts < since) break;
+      if (h.id === id) n++;
+    }
+    return n;
+  }
+
+  function weightOf(d, now) {
+    if (d.affinity === -2) return 0;            // 讨厌：归零
+    var cfg = state.settings;
+    var w = 1;
+    if (d.affinity === 1) w *= cfg.likeBoost;
+    else if (d.affinity === -1) w *= cfg.dislikePenalty;
+
+    if (d.lastPick) {
+      var hours = Math.max(0, (now - d.lastPick) / 3600000);
+      var fresh = 1 - cfg.decay * Math.exp(-hours / Math.max(0.5, cfg.tauHours));
+      w *= Math.max(0.04, fresh);
+    }
+    var recent = countRecent(d.id, now);
+    w *= 1 / (1 + cfg.freqPenalty * recent);
+    return w;
+  }
+
+  function weightsNow() {
+    var now = Date.now();
+    var list = state.dishes.map(function (d) { return { d: d, w: weightOf(d, now) }; });
+    var total = list.reduce(function (a, x) { return a + x.w; }, 0);
+    return { list: list, total: total, now: now };
+  }
+
+  function pctOf(w, total) {
+    if (total <= 0) return 0;
+    return (w / total) * 100;
+  }
+
+  function fmtPct(p) {
+    if (p <= 0) return '0%';
+    if (p < 0.1) return '<0.1%';
+    return (p < 1 ? p.toFixed(1) : p.toFixed(0)) + '%';
+  }
+
+  /* ── 抽取 ─────────────────────────────────────── */
+  var rolling = false;
+  var rollToken = 0;
+  var currentId = null;
+
+  function available() {
+    return state.dishes.filter(function (d) { return weightOf(d, Date.now()) > 0; });
+  }
+
+  function pick(list) {
+    var now = Date.now();
+    var ws = list.map(function (d) { return weightOf(d, now); });
+    var total = ws.reduce(function (a, b) { return a + b; }, 0);
+    if (total <= 0) return null;
+    var r = Math.random() * total;
+    for (var i = 0; i < list.length; i++) {
+      r -= ws[i];
+      if (r <= 0) return list[i];
+    }
+    return list[list.length - 1];
+  }
+
+  function roll() {
+    if (rolling) return;
+    var list = available();
+    if (!list.length) {
+      if (!state.dishes.length) { setTip('菜单是空的，先去「编辑菜单」加几个菜。'); openEditor(); }
+      else setTip('所有菜都被标成「讨厌」了，先在下面放开几个。');
+      return;
+    }
+    rolling = true;
+    var btn = $('btnDraw');
+    btn.disabled = true;
+    var slot = $('slot');
+    slot.dataset.state = 'rolling';
+    $('slotTag').textContent = '抽取中';
+    $('slotFoot').textContent = '';
+    $('quick').hidden = true;
+
+    var t0 = performance.now();
+    var dur = 1100;
+    var token = ++rollToken;
+
+    function tick() {
+      if (token !== rollToken) return;
+      var el = performance.now() - t0;
+      if (el >= dur) { finish(list); return; }
+      var p = el / dur;
+      var d = list[Math.floor(Math.random() * list.length)];
+      $('slotName').textContent = d.name;
+      $('slotShop').textContent = d.shop || '—';
+      $('slotAddr').textContent = d.address || '';
+      $('slotPrice').textContent = '¥' + fmtPrice(d.price);
+      setTimeout(tick, 38 + 300 * Math.pow(p, 3.2));
+    }
+    // 用定时器而不是 rAF：切到后台标签页时 rAF 会停，定时器仍会走完
+    setTimeout(tick, 16);
+  }
+
+  function finish(list) {
+    var d = pick(list);
+    rolling = false;
+    $('btnDraw').disabled = false;
+    if (!d) { setTip('这一轮没抽出来，再点一次。'); $('slot').dataset.state = 'idle'; return; }
+
+    d.lastPick = Date.now();
+    d.picks = (d.picks || 0) + 1;
+    state.history.unshift({ id: d.id, name: d.name, shop: d.shop, ts: d.lastPick });
+    state.history = state.history.slice(0, 300);
+    save();
+
+    currentId = d.id;
+    showDish(d, true);
+    renderQuick(d);
+    renderPool();
+    renderRecent();
+    var p = pctAfter(d);
+    setTip('已记一次。它在接下来的权重里降到 ' + fmtPct(p) + '，会慢慢回升。');
+    $('btnDraw').querySelector('span').textContent = '再抽一个';
+  }
+
+  function pctAfter(d) {
+    var now = Date.now();
+    var total = 0;
+    state.dishes.forEach(function (x) { total += weightOf(x, now); });
+    return pctOf(weightOf(d, now), total);
+  }
+
+  function showDish(d, picked) {
+    var slot = $('slot');
+    slot.dataset.state = picked ? 'picked' : 'idle';
+    $('slotTag').textContent = picked ? '今天就吃' : '待机';
+    $('slotName').textContent = d.name;
+    $('slotShop').textContent = d.shop || '—';
+    $('slotAddr').textContent = d.address || '';
+    $('slotPrice').textContent = '¥' + fmtPrice(d.price);
+    var marks = { 1: '喜欢', 0: '一般', '-1': '不喜欢', '-2': '讨厌' };
+    $('slotFoot').textContent = picked
+      ? '态度：' + marks[d.affinity] + ' · 下次概率 ' + fmtPct(pctAfter(d))
+      : '';
+  }
+
+  /* ── 抽中后的态度快捷键 ───────────────────────── */
+  var AFF = [
+    { v: 1, ico: '♥', label: '喜欢' },
+    { v: 0, ico: '·', label: '一般' },
+    { v: -1, ico: '↓', label: '不喜欢' },
+    { v: -2, ico: '✕', label: '讨厌' }
+  ];
+
+  function renderQuick(d) {
+    var box = $('quick');
+    box.hidden = false;
+    box.innerHTML = '';
+    AFF.forEach(function (a) {
+      var b = document.createElement('button');
+      b.className = 'qbtn';
+      b.type = 'button';
+      b.setAttribute('aria-pressed', String(d.affinity === a.v));
+      b.innerHTML = '<span class="ico">' + a.ico + '</span><span>' + a.label + '</span>';
+      b.addEventListener('click', function () {
+        setAffinity(d.id, a.v);
+      });
+      box.appendChild(b);
+    });
+  }
+
+  function setAffinity(id, v) {
+    var d = state.dishes.find(function (x) { return x.id === id; });
+    if (!d) return;
+    d.affinity = v;
+    save();
+    if (currentId === id) {
+      showDish(d, true);
+      renderQuick(d);
+      setTip(
+        v === -2 ? '「' + d.name + '」已排除，不会再抽到。'
+          : v === 1 ? '「' + d.name + '」权重 ×' + state.settings.likeBoost + '。'
+            : v === -1 ? '「' + d.name + '」权重 ×' + state.settings.dislikePenalty + '。'
+              : '「' + d.name + '」恢复常规权重。'
+      );
+    }
+    renderPool();
+  }
+
+  /* ── 概率榜 ───────────────────────────────────── */
+  function renderPool() {
+    var ul = $('pool');
+    var q = ($('search').value || '').trim().toLowerCase();
+    var W = weightsNow();
+    var rows = W.list.slice().sort(function (a, b) { return b.w - a.w; });
+
+    // 刚抽中的那一个置顶，让「降温」看得见
+    if (currentId) {
+      rows.sort(function (a, b) {
+        if (a.d.id === currentId) return -1;
+        if (b.d.id === currentId) return 1;
+        return b.w - a.w;
+      });
+    }
+
+    var visible = rows.filter(function (x) {
+      if (!q) return true;
+      return (x.d.name + ' ' + x.d.shop + ' ' + x.d.address).toLowerCase().indexOf(q) >= 0;
+    });
+
+    $('poolCount').textContent = state.dishes.length + ' 个菜';
+    ul.innerHTML = '';
+
+    if (!visible.length) {
+      var li = document.createElement('li');
+      li.className = 'empty';
+      li.textContent = q ? '没有匹配的菜' : '菜单是空的';
+      ul.appendChild(li);
+      return;
+    }
+
+    visible.forEach(function (x) {
+      var d = x.d;
+      var pct = pctOf(x.w, W.total);
+      var li = document.createElement('li');
+      li.className = 'pitem';
+      if (x.w <= 0) li.dataset.off = '1';
+      if (d.id === currentId) li.dataset.last = '1';
+
+      var tags = '';
+      if (d.id === currentId) tags += '<i class="p-cur">刚抽中</i>';
+      if (d.affinity === 1) tags += '<i class="p-like">喜欢</i>';
+      else if (d.affinity === -2) tags += '<i class="p-hate">讨厌</i>';
+      else if (d.affinity === -1) tags += '<i class="p-hate" style="color:#9aa1af">不喜欢</i>';
+
+      var barW = x.w <= 0 ? 0 : Math.min(1, x.w) * 100;
+
+      li.innerHTML =
+        '<div class="p-top"><span class="p-name"></span>' + tags + '</div>' +
+        '<div class="p-pct">' + (x.w <= 0 ? '排除' : fmtPct(pct)) + '</div>' +
+        '<div class="p-sub"></div>' +
+        '<div class="p-bar" title="当前权重 ' + Math.round(x.w * 100) + '%（常规为 100%）"><i style="width:' + barW.toFixed(1) + '%"></i></div>';
+
+      li.querySelector('.p-name').textContent = d.name;
+      li.querySelector('.p-sub').textContent = '¥' + fmtPrice(d.price) + ' · ' + (d.shop || '—');
+      ul.appendChild(li);
+    });
+  }
+
+  /* ── 最近抽到 ─────────────────────────────────── */
+  function renderRecent() {
+    var box = $('recent');
+    var items = state.history.slice(0, 3);
+    if (!items.length) { box.hidden = true; box.innerHTML = ''; return; }
+    box.hidden = false;
+    box.innerHTML = '<div class="recent-title">最近抽到</div>';
+    items.forEach(function (h) {
+      var row = document.createElement('div');
+      row.className = 'rc';
+      var n = document.createElement('span');
+      n.className = 'rc-name';
+      n.textContent = h.name;
+      var t = document.createElement('span');
+      t.className = 'rc-time';
+      t.textContent = relTime(h.ts);
+      row.appendChild(n);
+      row.appendChild(t);
+      box.appendChild(row);
+    });
+  }
+
+  /* ── 提示 ─────────────────────────────────────── */
+  var tipTimer = null;
+  function setTip(text) {
+    $('tip').textContent = text;
+  }
+
+  /* ── 编辑菜单 ─────────────────────────────────── */
+  var dlgEdit = $('dlgEdit');
+
+  function openEditor() {
+    var wrap = $('editList');
+    wrap.innerHTML = '';
+    state.dishes.forEach(function (d) { wrap.appendChild(editRow(d)); });
+    var s = state.settings;
+    $('setTau').value = s.tauHours;
+    $('setDecay').value = s.decay;
+    $('setLike').value = s.likeBoost;
+    $('setDislike').value = s.dislikePenalty;
+    dlgEdit.showModal();
+  }
+
+  function editRow(d) {
+    var row = document.createElement('div');
+    row.className = 'edit-row';
+    row.dataset.id = d.id || '';
+
+    function input(cls, ph, val, type) {
+      var el = document.createElement('input');
+      el.className = cls;
+      el.placeholder = ph;
+      el.value = val == null ? '' : val;
+      if (type) { el.type = type; if (type === 'number') { el.min = '0'; el.step = '0.5'; } }
+      return el;
+    }
+
+    row.appendChild(input('f-name', '菜名', d.name));
+    row.appendChild(input('f-price', '价格', d.price, 'number'));
+    row.appendChild(input('f-shop', '店名 / 窗口', d.shop));
+    row.appendChild(input('f-addr', '地址', d.address));
+
+    var sel = document.createElement('select');
+    sel.className = 'f-aff';
+    [['1', '喜欢'], ['0', '一般'], ['-1', '不喜欢'], ['-2', '讨厌']].forEach(function (o) {
+      var opt = document.createElement('option');
+      opt.value = o[0];
+      opt.textContent = o[1];
+      if (String(d.affinity) === o[0]) opt.selected = true;
+      sel.appendChild(opt);
+    });
+    row.appendChild(sel);
+
+    var del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'del';
+    del.textContent = '×';
+    del.title = '删除';
+    del.addEventListener('click', function () { row.remove(); });
+    row.appendChild(del);
+
+    return row;
+  }
+
+  function saveEditor() {
+    var rows = [].slice.call($('editList').querySelectorAll('.edit-row'));
+    var byId = {};
+    state.dishes.forEach(function (d) { byId[d.id] = d; });
+    var next = [];
+
+    rows.forEach(function (row) {
+      var name = row.querySelector('.f-name').value.trim();
+      if (!name) return;
+      var old = byId[row.dataset.id];
+      next.push(normalizeDish({
+        id: old ? old.id : uid(),
+        name: name,
+        price: row.querySelector('.f-price').value,
+        shop: row.querySelector('.f-shop').value.trim(),
+        address: row.querySelector('.f-addr').value.trim(),
+        affinity: Number(row.querySelector('.f-aff').value),
+        lastPick: old ? old.lastPick : 0,
+        picks: old ? old.picks : 0
+      }));
+    });
+
+    if (!next.length) {
+      alert('至少要留一个菜，不然没法抽。');
+      return;
+    }
+
+    var s = state.settings;
+    s.tauHours = clamp(Number($('setTau').value) || DEFAULT_SETTINGS.tauHours, 1, 168);
+    s.decay = clamp(Number($('setDecay').value), 0, 0.95);
+    s.likeBoost = clamp(Number($('setLike').value) || DEFAULT_SETTINGS.likeBoost, 1, 10);
+    s.dislikePenalty = clamp(Number($('setDislike').value), 0.05, 1);
+
+    state.dishes = next;
+    save();
+    renderPool();
+
+    if (currentId && !next.some(function (d) { return d.id === currentId; })) {
+      currentId = null;
+      $('quick').hidden = true;
+      $('slot').dataset.state = 'idle';
+      $('slotTag').textContent = '待机';
+      $('slotName').textContent = '准备好了吗';
+      $('slotShop').textContent = '点下面的大按钮，交给运气';
+      $('slotAddr').textContent = '';
+      $('slotPrice').textContent = '';
+      $('slotFoot').textContent = '';
+    } else if (currentId) {
+      var cur = next.find(function (d) { return d.id === currentId; });
+      showDish(cur, true);
+      renderQuick(cur);
+    }
+    setTip('菜单已保存：' + next.length + ' 个菜。');
+    dlgEdit.close();
+  }
+
+  /* ── 导入导出 ─────────────────────────────────── */
+  function doExport() {
+    var data = { version: 1, exportedAt: new Date().toISOString(), dishes: state.dishes, settings: state.settings };
+    var blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = '今天吃什么-菜单.json';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 0);
+  }
+
+  function doImport(file) {
+    var reader = new FileReader();
+    reader.onload = function () {
+      try {
+        var raw = JSON.parse(String(reader.result));
+        var arr = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.dishes) ? raw.dishes : null);
+        if (!arr || !arr.length) throw new Error('empty');
+        var list = arr.map(normalizeDish).filter(function (d) { return d.name; });
+        if (!list.length) throw new Error('empty');
+        state.dishes = list;
+        if (raw && raw.settings) state.settings = Object.assign({}, DEFAULT_SETTINGS, state.settings, raw.settings);
+        currentId = null;
+        save();
+        renderPool();
+        openEditor();
+        setTip('已导入 ' + list.length + ' 个菜。');
+      } catch (e) {
+        alert('这个 JSON 读不出来，检查一下格式。');
+      }
+    };
+    reader.readAsText(file);
+  }
+
+  /* ── 记录 ─────────────────────────────────────── */
+  function openHistory() {
+    var ul = $('historyList');
+    ul.innerHTML = '';
+    if (!state.history.length) {
+      var li = document.createElement('li');
+      li.className = 'empty';
+      li.textContent = '还没有记录，先抽一个。';
+      ul.appendChild(li);
+    } else {
+      state.history.slice(0, 60).forEach(function (h) {
+        var li = document.createElement('li');
+        li.className = 'hitem';
+        var left = document.createElement('span');
+        left.textContent = h.name;
+        var shop = document.createElement('span');
+        shop.className = 'h-shop';
+        shop.textContent = h.shop || '';
+        left.appendChild(shop);
+        var right = document.createElement('span');
+        right.className = 'h-time';
+        right.textContent = relTime(h.ts);
+        li.appendChild(left);
+        li.appendChild(right);
+        ul.appendChild(li);
+      });
+    }
+    $('dlgHistory').showModal();
+  }
+
+  /* ── 事件绑定 ─────────────────────────────────── */
+  function bind() {
+    $('btnDraw').addEventListener('click', roll);
+    $('btnEdit').addEventListener('click', openEditor);
+    $('btnHistory').addEventListener('click', openHistory);
+    $('btnAddRow').addEventListener('click', function () {
+      var row = editRow({ name: '', price: '', shop: '', address: '', affinity: 0 });
+      $('editList').appendChild(row);
+      row.querySelector('.f-name').focus();
+    });
+    $('btnSaveEdit').addEventListener('click', saveEditor);
+    $('btnExport').addEventListener('click', doExport);
+    $('btnImport').addEventListener('click', function () { $('fileImport').click(); });
+    $('fileImport').addEventListener('change', function (e) {
+      var f = e.target.files && e.target.files[0];
+      if (f) doImport(f);
+      e.target.value = '';
+    });
+    $('btnSeed').addEventListener('click', function () {
+      if (!confirm('用示例菜单覆盖现在的数据？记录也会清掉。')) return;
+      state = seedState();
+      currentId = null;
+      save();
+      renderPool();
+      renderRecent();
+      $('quick').hidden = true;
+      $('slot').dataset.state = 'idle';
+      $('slotTag').textContent = '待机';
+      $('slotName').textContent = '准备好了吗';
+      $('slotShop').textContent = '点下面的大按钮，交给运气';
+      $('slotAddr').textContent = '';
+      $('slotPrice').textContent = '';
+      $('slotFoot').textContent = '';
+      setTip('已恢复示例菜单（' + state.dishes.length + ' 个菜），记得改成你自己的窗口。');
+      openEditor();
+    });
+    $('btnClearHistory').addEventListener('click', function () {
+      if (!confirm('清空抽取记录？冷却状态也会跟着重置。')) return;
+      state.history = [];
+      state.dishes.forEach(function (d) { d.lastPick = 0; d.picks = 0; });
+      save();
+      openHistory();
+      renderPool();
+      renderRecent();
+      setTip('记录与冷却状态已重置。');
+    });
+    $('search').addEventListener('input', renderPool);
+
+    document.addEventListener('keydown', function (e) {
+      if (document.querySelector('dialog[open]')) return;
+      var tag = (e.target.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+      if (e.code === 'Space' || e.code === 'Enter' || e.key === 'Enter') {
+        e.preventDefault();
+        roll();
+      }
+    });
+  }
+
+  /* ── 启动 ─────────────────────────────────────── */
+  function init() {
+    bind();
+    renderPool();
+    renderRecent();
+    setTip('共 ' + state.dishes.length + ' 个候选。按空格或点按钮开始。');
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();

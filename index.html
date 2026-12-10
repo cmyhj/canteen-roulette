@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>今天吃什么 · 食堂随机机</title>
+<meta name="description" content="食堂随机抽取：抽过的自动降温，喜欢的加权，讨厌的直接排除。" />
+<meta name="theme-color" content="#0a0b0e" />
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🍚</text></svg>" />
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<div class="glow" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="mark">🍚</span>
+    <div class="brand-text">
+      <h1>今天吃什么</h1>
+      <p>食堂随机 · 抽过就降温</p>
+    </div>
+  </div>
+  <div class="topbar-actions">
+    <button class="btn ghost" id="btnHistory">记录</button>
+    <button class="btn ghost" id="btnEdit">编辑菜单</button>
+  </div>
+</header>
+
+<main>
+  <section class="stage">
+    <div class="slot" id="slot" data-state="idle">
+      <div class="slot-top">
+        <span class="slot-tag" id="slotTag">待机</span>
+        <span class="slot-price" id="slotPrice"></span>
+      </div>
+      <div class="slot-name" id="slotName">准备好了吗</div>
+      <div class="slot-shop" id="slotShop">点下面的大按钮，交给运气</div>
+      <div class="slot-addr" id="slotAddr"></div>
+      <div class="slot-foot" id="slotFoot"></div>
+    </div>
+
+    <button class="draw" id="btnDraw">
+      <span>抽 一 个</span>
+      <em>空格 / 回车</em>
+    </button>
+
+    <div class="quick" id="quick" hidden></div>
+    <p class="tip" id="tip"></p>
+    <div class="recent" id="recent" hidden></div>
+  </section>
+
+  <aside class="panel">
+    <div class="panel-head">
+      <h2>候选与概率</h2>
+      <span class="count" id="poolCount"></span>
+    </div>
+    <p class="panel-note">条越短 = 越近期抽过 / 越不喜欢</p>
+    <input id="search" class="search" type="search" placeholder="搜菜名、食堂、地址" autocomplete="off" />
+    <ul class="pool" id="pool"></ul>
+  </aside>
+</main>
+
+<footer class="foot">
+  <span>数据只存在这台设备的浏览器里</span>
+  <span class="dot">·</span>
+  <span>抽中后一段时间权重降低，随后慢慢回升</span>
+</footer>
+
+<!-- 编辑菜单 -->
+<dialog id="dlgEdit" class="dlg">
+  <form method="dialog" class="dlg-head">
+    <h3>编辑菜单</h3>
+    <button class="btn ghost small" value="close">关闭</button>
+  </form>
+  <div class="dlg-body">
+    <p class="row-help">四个属性：名称 / 价格 / 店名 / 地址。改完点右下角「保存」。</p>
+    <div id="editList" class="edit-list"></div>
+    <div class="edit-actions">
+      <button class="btn ghost" id="btnAddRow" type="button">+ 添加菜品</button>
+      <button class="btn primary" id="btnSaveEdit" type="button">保存</button>
+    </div>
+
+    <details class="adv">
+      <summary>高级设置</summary>
+      <div class="adv-grid">
+        <label>冷却时长（小时）<input id="setTau" type="number" min="1" max="168" step="1" /></label>
+        <label>抽中后残留权重<input id="setDecay" type="number" min="0" max="0.95" step="0.01" /></label>
+        <label>喜欢加成（倍）<input id="setLike" type="number" min="1" max="10" step="0.1" /></label>
+        <label>不喜欢系数<input id="setDislike" type="number" min="0.05" max="1" step="0.05" /></label>
+      </div>
+      <p class="row-help">残留权重 0.82 = 刚抽完只剩 18% 权重；冷却时长决定多久回到接近 100%。</p>
+    </details>
+
+    <div class="io">
+      <button class="btn ghost" id="btnExport" type="button">导出 JSON</button>
+      <button class="btn ghost" id="btnImport" type="button">导入 JSON</button>
+      <button class="btn danger" id="btnSeed" type="button">恢复示例数据</button>
+      <input type="file" id="fileImport" accept="application/json" hidden />
+    </div>
+  </div>
+</dialog>
+
+<!-- 记录 -->
+<dialog id="dlgHistory" class="dlg">
+  <form method="dialog" class="dlg-head">
+    <h3>抽取记录</h3>
+    <button class="btn ghost small" value="close">关闭</button>
+  </form>
+  <div class="dlg-body">
+    <ul class="history" id="historyList"></ul>
+    <div class="edit-actions">
+      <button class="btn ghost" id="btnClearHistory" type="button">清空记录</button>
+    </div>
+  </div>
+</dialog>
+
+<script src="app.js"></script>
+</body>
+</html>
